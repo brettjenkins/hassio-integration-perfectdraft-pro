@@ -26,7 +26,7 @@
       }
     },
     "error": {
-      "invalid_auth": "Authentication failed: {reason}. The token may have expired (2 min limit); try again with a fresh token.",
+      "invalid_auth": "Authentication failed: {reason}. Try again with a fresh token.",
       "invalid_credentials": "PerfectDraft rejected the email or password: {reason}.",
       "token_rejected": "PerfectDraft rejected the verification token: {reason}. Generate a fresh token and paste it within 2 minutes.",
       "cannot_connect": "Cannot connect to PerfectDraft service.",
@@ -34,7 +34,9 @@
     },
     "abort": {
       "already_configured": "This PerfectDraft account is already configured.",
-      "reauth_successful": "Re-authentication successful."
+      "reauth_successful": "Re-authentication successful.",
+      "reauth_account_mismatch": "Those credentials are for a different PerfectDraft account. Re-authenticate with the account this integration was set up with, or delete the integration and add the other account separately.",
+      "already_in_progress": "Setup for this PerfectDraft account is already under way. Finish or cancel the pending flow first — look for it under Settings > Devices & Services."
     }
   },
   "entity": {

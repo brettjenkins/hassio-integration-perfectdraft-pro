@@ -4,9 +4,14 @@
 __pycache__/
 *.pyc
 .venv/
+.venv-test/
+.pytest_cache/
 .credentials.json
 *.swp
 custom_components/perfectdraft.zip
+apk_decompiled/
 .credentials*
+
 *.apk
+k8s-token-extractor.yaml
 .github-token
