@@ -9,7 +9,7 @@ This fork is maintained for the [seemy.beer](https://seemy.beer) tap sign, and s
 | Sensor | Description | Unit |
 |--------|-------------|------|
 | Temperature | Current beer temperature | °C |
-| Keg | Name of the tapped beer, resolved from a [bundled catalog](#the-keg-name-catalog) of 118 kegs | — |
+| Keg | Name of the tapped beer, resolved from a [bundled catalog](#the-keg-name-catalog) of 119 kegs | — |
 | Keg Product | Numeric product ID of the fitted keg | — |
 | Keg Remaining | Beer left in the keg | % |
 | Keg Freshness | Days remaining until 30-day freshness expires | days |
