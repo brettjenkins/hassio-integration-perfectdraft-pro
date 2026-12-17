@@ -31,7 +31,7 @@ _LOGGER = logging.getLogger(__name__)
 
 CONF_RECAPTCHA_TOKEN = "recaptcha_token"
 
-_AUTH_ERROR_KEYS = {
+_AUTH_ERRORS = {
     "credentials": "invalid_credentials",
     "token": "token_rejected",
     "other": "invalid_auth",
@@ -46,19 +46,23 @@ class PerfectDraftConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     def __init__(self) -> None:
         self._email: str | None = None
         self._password: str | None = None
-        self._placeholders: dict[str, str] = {"reason": ""}
+        # Fills {reason} in the error strings; every form must pass it.
+        self._auth_reason = ""
 
     async def async_step_user(
         self, user_input: dict[str, Any] | None = None
     ) -> config_entries.ConfigFlowResult:
         """Step 1: collect email and password."""
-        errors: dict[str, str] = {}
-
         if user_input is not None:
             self._email = user_input[CONF_EMAIL]
             self._password = user_input[CONF_PASSWORD]
             return await self.async_step_token()
 
+        return self._show_user_form({})
+
+    def _show_user_form(
+        self, errors: dict[str, str]
+    ) -> config_entries.ConfigFlowResult:
         return self.async_show_form(
             step_id="user",
             data_schema=vol.Schema(
@@ -68,6 +72,7 @@ class PerfectDraftConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 }
             ),
             errors=errors,
+            description_placeholders={"reason": self._auth_reason},
         )
 
     async def async_step_token(
@@ -88,12 +93,15 @@ class PerfectDraftConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 )
             except AuthenticationError as err:
                 _LOGGER.error("Authentication failed: %s", err)
-                errors["base"] = _AUTH_ERROR_KEYS[err.kind]
-                self._placeholders = {"reason": err.display_reason}
-                if errors["base"] == "invalid_credentials":
-                    # A fresh token will not help; send the user back to the
-                    # credentials form instead of looping on the token step.
-                    return self._show_credentials_form(errors)
+                self._auth_reason = err.display_reason
+                error = _AUTH_ERRORS[err.kind]
+                if error == "invalid_credentials":
+                    # A fresh token cannot fix a wrong password, so ask for
+                    # the credentials again instead of looping on this step.
+                    if self.source == config_entries.SOURCE_REAUTH:
+                        return self._show_reauth_confirm_form({"base": error})
+                    return self._show_user_form({"base": error})
+                errors["base"] = error
             except PerfectDraftConnectionError as err:
                 _LOGGER.error("Connection failed: %s", err)
                 errors["base"] = "cannot_connect"
@@ -101,33 +109,27 @@ class PerfectDraftConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 _LOGGER.error("API error during auth: %s", err)
                 errors["base"] = "unknown"
             else:
+                reauth_entry = (
+                    self._get_reauth_entry()
+                    if self.source == config_entries.SOURCE_REAUTH
+                    else None
+                )
+                machine_id = (
+                    reauth_entry.data.get(CONF_MACHINE_ID) if reauth_entry else None
+                )
+
+                if machine_id:
+                    return await self._async_persist(
+                        client, reauth_entry, machine_id
+                    )
+
                 try:
                     profile = await client.get_user_profile()
                 except (PerfectDraftApiError, PerfectDraftConnectionError):
                     errors["base"] = "cannot_connect"
                 else:
-                    machine_id = _extract_machine_id(profile)
-                    data = {
-                        CONF_EMAIL: self._email,
-                        CONF_ACCESS_TOKEN: client.access_token,
-                        CONF_ID_TOKEN: client.id_token,
-                        CONF_REFRESH_TOKEN: client.refresh_token,
-                        CONF_MACHINE_ID: machine_id,
-                    }
-
-                    if self.source == config_entries.SOURCE_REAUTH:
-                        # Store the new tokens on the existing entry and reload
-                        # it; the unique-ID abort below would discard them.
-                        return self.async_update_reload_and_abort(
-                            self._get_reauth_entry(), data_updates=data
-                        )
-
-                    await self.async_set_unique_id(self._email.lower())
-                    self._abort_if_unique_id_configured()
-
-                    return self.async_create_entry(
-                        title=f"PerfectDraft ({self._email})",
-                        data=data,
+                    return await self._async_persist(
+                        client, reauth_entry, _extract_machine_id(profile)
                     )
 
         return self.async_show_form(
@@ -138,24 +140,42 @@ class PerfectDraftConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 }
             ),
             errors=errors,
-            description_placeholders=self._placeholders,
+            description_placeholders={"reason": self._auth_reason},
         )
 
-    def _show_credentials_form(
-        self, errors: dict[str, str]
+    async def _async_persist(
+        self,
+        client: PerfectDraftApiClient,
+        reauth_entry: config_entries.ConfigEntry | None,
+        machine_id: str | None,
     ) -> config_entries.ConfigFlowResult:
-        """Re-show the email/password form for this flow (setup or reauth)."""
-        reauth = self.source == config_entries.SOURCE_REAUTH
-        return self.async_show_form(
-            step_id="reauth_confirm" if reauth else "user",
-            data_schema=vol.Schema(
-                {
-                    vol.Required(CONF_EMAIL, default=self._email or ""): str,
-                    vol.Required(CONF_PASSWORD): str,
-                }
-            ),
-            errors=errors,
-            description_placeholders=self._placeholders,
+        """Store the freshly issued tokens.
+
+        Reauth must update the entry it was started for. Creating a new one
+        would change the entry_id and orphan every entity's unique_id, and
+        `_abort_if_unique_id_configured` cannot be used here at all: during
+        reauth the unique ID belongs to that very entry, so the duplicate
+        guard would abort the flow and discard the new tokens.
+        """
+        data = {
+            CONF_ACCESS_TOKEN: client.access_token,
+            CONF_ID_TOKEN: client.id_token,
+            CONF_REFRESH_TOKEN: client.refresh_token,
+            CONF_MACHINE_ID: machine_id,
+        }
+
+        await self.async_set_unique_id(self._email.lower())
+
+        if reauth_entry is not None:
+            self._abort_if_unique_id_mismatch(reason="reauth_account_mismatch")
+            return self.async_update_reload_and_abort(
+                reauth_entry, data_updates=data
+            )
+
+        self._abort_if_unique_id_configured()
+        return self.async_create_entry(
+            title=f"PerfectDraft ({self._email})",
+            data={CONF_EMAIL: self._email, **data},
         )
 
     async def async_step_reauth(
@@ -169,13 +189,16 @@ class PerfectDraftConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         self, user_input: dict[str, Any] | None = None
     ) -> config_entries.ConfigFlowResult:
         """Ask user to re-enter credentials for reauth."""
-        errors: dict[str, str] = {}
-
         if user_input is not None:
             self._email = user_input[CONF_EMAIL]
             self._password = user_input[CONF_PASSWORD]
             return await self.async_step_token()
 
+        return self._show_reauth_confirm_form({})
+
+    def _show_reauth_confirm_form(
+        self, errors: dict[str, str]
+    ) -> config_entries.ConfigFlowResult:
         return self.async_show_form(
             step_id="reauth_confirm",
             data_schema=vol.Schema(
@@ -185,6 +208,7 @@ class PerfectDraftConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 }
             ),
             errors=errors,
+            description_placeholders={"reason": self._auth_reason},
         )
 
     @staticmethod

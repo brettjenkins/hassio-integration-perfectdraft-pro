@@ -11,7 +11,7 @@ from .const import (
     API_BASE_URL,
     API_KEY,
     COGNITO_CLIENT_ID,
-    COGNITO_IDP_URL,
+    COGNITO_REGION,
     RECAPTCHA_ACTION,
     RECAPTCHA_DOMAIN,
 )
@@ -23,6 +23,7 @@ from .exceptions import (
 
 _LOGGER = logging.getLogger(__name__)
 
+COGNITO_IDP_URL = f"https://cognito-idp.{COGNITO_REGION}.amazonaws.com/"
 COGNITO_HEADERS = {
     "Content-Type": "application/x-amz-json-1.1",
     "X-Amz-Target": "AWSCognitoIdentityProviderService.InitiateAuth",
@@ -30,28 +31,25 @@ COGNITO_HEADERS = {
 
 
 def _parse_cognito_error(body: str) -> tuple[str | None, str | None]:
-    """Extract (error type, message) from a Cognito JSON error body.
+    """Return (error type, message) from a Cognito error body.
 
-    Cognito returns ``{"__type": "NotAuthorizedException", "message": "..."}``;
-    the type is sometimes namespaced (``com.amazonaws...#NotAuthorizedException``).
-    Older gateway responses used ``Code``/``Message``, so accept those too.
-    A non-JSON body (e.g. a WAF page) is returned, truncated, as the message.
+    Cognito answers ``{"__type": "...", "message": "..."}``, sometimes with a
+    namespaced type (``com.amazonaws...#NotAuthorizedException``). A body that
+    is not JSON, such as an HTML error page, becomes the message, truncated.
     """
     try:
         data = json.loads(body)
-    except (TypeError, ValueError):
-        text = body.strip()[:200] if isinstance(body, str) else ""
-        return None, text or None
+    except ValueError:
+        return None, body.strip()[:200] or None
     if not isinstance(data, dict):
         return None, None
-    code = data.get("__type") or data.get("Code")
-    reason = data.get("message") or data.get("Message")
-    if isinstance(code, str) and "#" in code:
+    code = data.get("__type")
+    reason = data.get("message")
+    if isinstance(code, str):
         code = code.rsplit("#", 1)[-1]
-    return (
-        code if isinstance(code, str) else None,
-        reason if isinstance(reason, str) else None,
-    )
+    else:
+        code = None
+    return code, reason if isinstance(reason, str) else None
 
 
 class PerfectDraftApiClient:
@@ -93,19 +91,13 @@ class PerfectDraftApiClient:
     async def authenticate(
         self, email: str, password: str, recaptcha_token: str
     ) -> dict[str, str]:
-        """Sign in directly against AWS Cognito with a reCAPTCHA token.
-
-        PerfectDraft's Cognito PreAuthentication Lambda validates the
-        reCAPTCHA token and now also requires a ``domain`` in the client
-        metadata. The api.perfectdraft.com ``/authentication/sign-in`` gateway
-        does not forward that field, so sign-in goes straight to Cognito's
-        ``InitiateAuth`` (USER_PASSWORD_AUTH), the same endpoint token refresh
-        already uses.
+        """Sign in directly against Cognito with a reCAPTCHA token.
 
         The token must be generated from a real browser on perfectdraft.com
         using the web reCAPTCHA Enterprise key with action Magento/login.
-
-        Returns the ``AccessToken``/``IdToken``/``RefreshToken`` mapping.
+        PerfectDraft's PreAuthentication Lambda also requires the shop's
+        origin as ``domain``; the api.perfectdraft.com sign-in gateway does
+        not forward it, so sign-in cannot go through the gateway.
         """
         payload = {
             "AuthFlow": "USER_PASSWORD_AUTH",
@@ -125,12 +117,6 @@ class PerfectDraftApiClient:
                 if resp.status in (400, 401, 403):
                     body = await resp.text()
                     code, reason = _parse_cognito_error(body)
-                    _LOGGER.debug(
-                        "Cognito sign-in rejected (%s): %s: %s",
-                        resp.status,
-                        code,
-                        reason,
-                    )
                     raise AuthenticationError(
                         f"Sign-in rejected ({resp.status}): {body}",
                         code=code,
@@ -147,12 +133,11 @@ class PerfectDraftApiClient:
         if not isinstance(result, dict) or not all(
             result.get(key) for key in ("AccessToken", "IdToken", "RefreshToken")
         ):
-            # A ChallengeName (e.g. NEW_PASSWORD_REQUIRED) instead of tokens.
             challenge = data.get("ChallengeName") if isinstance(data, dict) else None
             raise AuthenticationError(
-                f"Sign-in did not return tokens (challenge: {challenge})",
+                f"Sign-in returned no tokens (challenge: {challenge})",
                 code=challenge,
-                reason=f"Cognito asked for {challenge}" if challenge else None,
+                reason=f"Sign-in requires {challenge}" if challenge else None,
             )
 
         self._access_token = result["AccessToken"]
@@ -160,17 +145,17 @@ class PerfectDraftApiClient:
         self._refresh_token = result["RefreshToken"]
 
         _LOGGER.debug("Authenticated successfully")
-        return {
-            "AccessToken": self._access_token,
-            "IdToken": self._id_token,
-            "RefreshToken": self._refresh_token,
-        }
+        return result
 
     async def refresh_access_token(self) -> dict[str, Any]:
         """Refresh tokens directly via AWS Cognito (bypasses API gateway + reCAPTCHA)."""
         if not self._refresh_token:
             raise AuthenticationError("No refresh token available")
 
+        headers = {
+            "Content-Type": "application/x-amz-json-1.1",
+            "X-Amz-Target": "AWSCognitoIdentityProviderService.InitiateAuth",
+        }
         payload = {
             "AuthFlow": "REFRESH_TOKEN_AUTH",
             "ClientId": COGNITO_CLIENT_ID,
@@ -181,15 +166,12 @@ class PerfectDraftApiClient:
 
         try:
             async with self._session.post(
-                COGNITO_IDP_URL, json=payload, headers=COGNITO_HEADERS
+                COGNITO_IDP_URL, json=payload, headers=headers
             ) as resp:
                 if resp.status in (400, 401, 403):
                     body = await resp.text()
-                    code, reason = _parse_cognito_error(body)
                     raise AuthenticationError(
-                        f"Cognito refresh failed ({resp.status}): {body}",
-                        code=code,
-                        reason=reason,
+                        f"Cognito refresh failed ({resp.status}): {body}"
                     )
                 if resp.status != 200:
                     body = await resp.text()

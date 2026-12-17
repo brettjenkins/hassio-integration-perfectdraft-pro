@@ -5,10 +5,9 @@ class PerfectDraftError(Exception):
     """Base exception for PerfectDraft."""
 
 
-# Cognito error types that mean the email/password pair itself is wrong, as
-# opposed to the reCAPTCHA token being rejected by the PreAuthentication Lambda.
 _CREDENTIAL_ERROR_CODES = frozenset({"NotAuthorizedException", "UserNotFoundException"})
 _TOKEN_ERROR_CODES = frozenset({"UserLambdaValidationException"})
+_MAX_REASON_LENGTH = 200
 
 
 class AuthenticationError(PerfectDraftError):
@@ -27,7 +26,7 @@ class AuthenticationError(PerfectDraftError):
 
     @property
     def kind(self) -> str:
-        """Classify the failure: ``credentials``, ``token`` or ``other``."""
+        """Which input was rejected: ``credentials``, ``token`` or ``other``."""
         if self.code in _CREDENTIAL_ERROR_CODES:
             return "credentials"
         if self.code in _TOKEN_ERROR_CODES:
@@ -36,9 +35,9 @@ class AuthenticationError(PerfectDraftError):
 
     @property
     def display_reason(self) -> str:
-        """Server-supplied reason for showing to the user, never empty."""
+        """Server-supplied reason for the config flow, never empty."""
         text = (self.reason or self.code or "").strip().rstrip(".")
-        return text or "no reason given"
+        return text[:_MAX_REASON_LENGTH] or "no reason given"
 
 
 class PerfectDraftApiError(PerfectDraftError):

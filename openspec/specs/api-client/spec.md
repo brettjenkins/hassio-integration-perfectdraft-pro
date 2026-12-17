@@ -1,3 +1,7 @@
+## Purpose
+
+The async client for PerfectDraft's cloud services and the integration's only point of contact with them. It signs in through AWS Cognito with the account's email, password and a reCAPTCHA verification token, refreshes the session without user involvement, and fetches the account's machines and their telemetry from `api.perfectdraft.com`.
+
 ## Requirements
 
 ### Requirement: Async HTTP client
@@ -8,25 +12,38 @@ The integration SHALL provide an async API client class (`PerfectDraftApiClient`
 - **THEN** it SHALL store the session and set the base URL to `https://api.perfectdraft.com`
 
 ### Requirement: Sign-in with reCAPTCHA token
-The client SHALL authenticate by calling AWS Cognito `InitiateAuth` directly at `https://cognito-idp.eu-west-1.amazonaws.com/` with `AuthFlow: USER_PASSWORD_AUTH`, the Cognito client ID, and the email and password as `USERNAME`/`PASSWORD`. The request SHALL use `Content-Type: application/x-amz-json-1.1` and `X-Amz-Target: AWSCognitoIdentityProviderService.InitiateAuth`. `ClientMetadata` SHALL carry `recaptchaToken`, `recaptchaAction: Magento/login` and `domain: https://www.perfectdraft.com`, which PerfectDraft's PreAuthentication Lambda requires. The api.perfectdraft.com `/authentication/sign-in` gateway SHALL NOT be used, because it does not forward `domain` and every sign-in through it is rejected (as of October 2026; see upstream Falkvinge/hassio-integration-perfectdraft-pro#11).
+The client SHALL authenticate by calling AWS Cognito `InitiateAuth` at `https://cognito-idp.eu-west-1.amazonaws.com/` with `AuthFlow: USER_PASSWORD_AUTH`, the Cognito client ID, and the email and password as `USERNAME` and `PASSWORD`. `ClientMetadata` SHALL carry `recaptchaToken`, `recaptchaAction: Magento/login`, and `domain: https://www.perfectdraft.com`, all three of which PerfectDraft's PreAuthentication check requires. The client SHALL NOT sign in through `api.perfectdraft.com/authentication/sign-in`, which does not forward `domain`.
 
 #### Scenario: Successful sign-in
 - **WHEN** the client calls `authenticate(email, password, recaptcha_token)`
-- **THEN** it SHALL POST the `InitiateAuth` request above to Cognito
-- **THEN** it SHALL parse the response with `content_type=None`
-- **THEN** it SHALL store `AccessToken`, `IdToken`, and `RefreshToken` from `AuthenticationResult` and return them
+- **THEN** it SHALL POST an `InitiateAuth` request to Cognito with `Content-Type: application/x-amz-json-1.1` and `X-Amz-Target: AWSCognitoIdentityProviderService.InitiateAuth`
+- **THEN** the request SHALL carry the `ClientMetadata` fields listed above
+- **THEN** it SHALL parse the response with `content_type=None` to accept `application/x-amz-json-1.1`
+- **THEN** it SHALL store the `AccessToken`, `IdToken`, and `RefreshToken` from `AuthenticationResult`
 
 #### Scenario: Challenge instead of tokens
-- **WHEN** Cognito answers 200 with a `ChallengeName` and no `AuthenticationResult`
-- **THEN** the client SHALL raise `AuthenticationError` with the challenge name as its code
+- **WHEN** Cognito answers 200 without a complete `AuthenticationResult`, for example with a `ChallengeName`
+- **THEN** the client SHALL raise `AuthenticationError`, carrying the challenge name as its error type when present
+- **THEN** no stored token SHALL change
 
 #### Scenario: Sign-in failure
 - **WHEN** Cognito returns 400, 401, or 403
 - **THEN** the client SHALL raise `AuthenticationError` with the status and response body
-- **THEN** the error SHALL carry the Cognito `__type` as `code` and `message` as `reason`
-- **THEN** `NotAuthorizedException` and `UserNotFoundException` SHALL classify as a credentials failure, and `UserLambdaValidationException` as a token failure
+- **THEN** the error SHALL expose the Cognito error type (`__type`, without any namespace prefix) and the human-readable message, when the body supplies them
 
-#### Scenario: Other failures
+#### Scenario: Rejection is classified
+- **WHEN** a sign-in is rejected with error type `NotAuthorizedException` or `UserNotFoundException`
+- **THEN** the error SHALL classify as a credentials failure
+- **WHEN** a sign-in is rejected with error type `UserLambdaValidationException`
+- **THEN** the error SHALL classify as a verification token failure
+- **WHEN** a sign-in is rejected with any other error type, or none
+- **THEN** the error SHALL classify as an other failure
+
+#### Scenario: Unreadable rejection body
+- **WHEN** a rejection body is not JSON, such as an HTML error page
+- **THEN** the client SHALL still raise `AuthenticationError`, with no error type and a reason truncated to at most 200 characters
+
+#### Scenario: Other sign-in failures
 - **WHEN** Cognito returns any other non-200 status
 - **THEN** the client SHALL raise `PerfectDraftApiError`
 - **WHEN** the request fails due to `aiohttp.ClientError`
@@ -34,7 +51,7 @@ The client SHALL authenticate by calling AWS Cognito `InitiateAuth` directly at 
 
 #### Scenario: Secrets are not logged
 - **WHEN** sign-in succeeds or fails
-- **THEN** the password, tokens and reCAPTCHA token SHALL NOT be logged; the Cognito error type and message MAY be
+- **THEN** the password, the verification token, and the issued tokens SHALL NOT be logged
 
 ### Requirement: Token refresh via Cognito
 The client SHALL refresh expired access tokens by calling AWS Cognito directly at `https://cognito-idp.eu-west-1.amazonaws.com/`, bypassing the API gateway and reCAPTCHA. The Cognito client ID is `57ddq2ppqg2jcpup06r2g1deur`.

@@ -1,3 +1,7 @@
+## Purpose
+
+The Home Assistant device and entities that represent a PerfectDraft machine on dashboards and in automations: beer temperature, keg level, the fitted keg and its beer name, machine status, pour data, and a client-side keg freshness countdown with a manual keg-change button.
+
 ## Requirements
 
 ### Requirement: HA Device per PerfectDraft machine
@@ -9,12 +13,30 @@ Each PerfectDraft machine SHALL be represented as an HA Device with manufacturer
 - **THEN** the device SHALL display the firmware version and serial number
 
 ### Requirement: Temperature sensor
-The integration SHALL expose the beer temperature as a sensor with device class TEMPERATURE.
+The integration SHALL expose the beer temperature as a sensor with device class TEMPERATURE. The sensor SHALL report a value only when the API supplies a plausible reading. A reading outside the closed range -20 °C to 50 °C SHALL be treated as a firmware sentinel rather than a measurement, because the probe reports -128 (`0x80` read as a signed 8-bit integer) before it has initialised.
 
 #### Scenario: Temperature reading
-- **WHEN** the coordinator has data
-- **THEN** the sensor SHALL report `details.displayedBeerTemperatureInCelsius` (falling back to `details.temperature`)
+- **WHEN** the coordinator has data AND `details.displayedBeerTemperatureInCelsius` is within the plausible range and is not 0
+- **THEN** the sensor SHALL report that value
 - **THEN** it SHALL have unit °C, state class MEASUREMENT, and suggested display precision 0
+
+#### Scenario: Fallback to details.temperature
+- **WHEN** `details.displayedBeerTemperatureInCelsius` is absent, 0, or outside the plausible range
+- **AND** `details.temperature` is within the plausible range
+- **THEN** the sensor SHALL report `details.temperature`
+
+#### Scenario: Uninitialised probe reports a sentinel
+- **WHEN** the machine's refrigeration has just started and a temperature field reads -128
+- **THEN** that field SHALL NOT be reported as a measurement
+
+#### Scenario: Both sources implausible
+- **WHEN** neither `details.displayedBeerTemperatureInCelsius` nor `details.temperature` yields a value within the plausible range
+- **THEN** the sensor SHALL report None, so Home Assistant records the state as unknown and excludes it from long-term statistics
+- **THEN** the entity SHALL remain available, because the coordinator poll succeeded and only the reading is missing
+
+#### Scenario: Non-numeric value
+- **WHEN** a temperature field holds a value that cannot be converted to a float
+- **THEN** that field SHALL be treated as absent and SHALL NOT raise an error
 
 ### Requirement: Keg remaining sensor
 The integration SHALL expose the keg's remaining volume as a percentage.
@@ -23,6 +45,50 @@ The integration SHALL expose the keg's remaining volume as a percentage.
 - **WHEN** the coordinator has data
 - **THEN** the sensor SHALL report `details.kegVolume / 6.0 * 100` rounded to 1 decimal
 - **THEN** it SHALL have unit %, state class MEASUREMENT, and icon mdi:keg
+
+### Requirement: Keg product ID sensor
+The integration SHALL expose the numeric product ID of the keg currently fitted in the machine, extracted from the API's `kegActive.keg` resource reference.
+
+#### Scenario: Product ID extracted from resource reference
+- **WHEN** the coordinator has data AND `kegActive.keg` holds a resource reference
+- **THEN** the sensor SHALL report the trailing path segment of that reference as an integer
+- **THEN** it SHALL have icon mdi:barcode
+
+#### Scenario: No keg fitted
+- **WHEN** `kegActive.keg` is absent or empty
+- **THEN** the sensor SHALL report no value
+
+#### Scenario: Reference is not numeric
+- **WHEN** the trailing path segment of `kegActive.keg` cannot be parsed as an integer
+- **THEN** the sensor SHALL report no value and SHALL NOT raise
+
+### Requirement: Keg name sensor
+The integration SHALL expose the name of the tapped beer, resolved from the keg product ID through a catalog bundled with the integration at `keg_catalog.json`. The catalog SHALL cover every keg the PerfectDraft app can select, including discontinued kegs that may still be fitted in a machine, and SHALL contain at least 117 product IDs.
+
+Catalog entries SHALL be observed directly from a machine reporting that product ID rather than inferred from shop listings, because the product IDs cannot be queried in bulk from the API. Entry names SHALL be the beer's name only, excluding shop-listing artefacts such as pack size, "Short Date" prefixes, or best-before dates.
+
+#### Scenario: Known product ID resolves to a name
+- **WHEN** the keg product ID is present in the catalog
+- **THEN** the sensor SHALL report the catalog's name for that ID
+- **THEN** it SHALL have icon mdi:beer
+
+#### Scenario: Unknown product ID
+- **WHEN** the keg product ID is not present in the catalog
+- **THEN** the sensor SHALL report no value
+
+#### Scenario: No keg fitted
+- **WHEN** no keg product ID can be determined
+- **THEN** the sensor SHALL report no value
+
+#### Scenario: Catalog unreadable or malformed
+- **WHEN** `keg_catalog.json` is missing or cannot be parsed
+- **THEN** the integration SHALL treat the catalog as empty and continue loading
+- **THEN** the keg name sensor SHALL report no value while every other entity SHALL be unaffected
+
+#### Scenario: Catalog format
+- **WHEN** the catalog file is read
+- **THEN** it SHALL be a flat JSON object mapping the product ID as a string key to the display name as a string value
+- **THEN** keys SHALL be ordered numerically
 
 ### Requirement: Connection sensor
 The integration SHALL expose the machine's connectivity status.
@@ -80,6 +146,9 @@ The integration SHALL expose the air pressure inside the keg.
 #### Scenario: No pressure reading
 - **WHEN** `details.kegPressure` is null
 - **THEN** the sensor SHALL report unavailable
+
+### Requirement: Update interval and integration version sensors
+The integration SHALL expose two diagnostic sensors: the coordinator's polling interval in seconds, and the manifest version with the fork tag appended as semver build metadata (for example `0.6.3+brettjenkins`).
 
 ### Requirement: Firmware sensor
 The integration SHALL expose the firmware version, disabled by default.
@@ -156,4 +225,4 @@ All entities SHALL have translated names via `translation_key` and corresponding
 
 #### Scenario: Names displayed
 - **WHEN** HA renders the entity list
-- **THEN** each sensor SHALL display its translated name (Temperature, Keg Remaining, Connection, Door, Pours, Last Pour, Keg Pressure, Firmware, Mode, Keg Freshness)
+- **THEN** each sensor SHALL display its translated name (Temperature, Keg Remaining, Keg Product, Keg, Connection, Door, Pours, Last Pour, Keg Pressure, Firmware, Mode, Update Interval, Integration Version, Keg Freshness)
